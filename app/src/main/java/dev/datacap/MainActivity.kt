@@ -14,7 +14,8 @@ import android.widget.LinearLayout
 import android.widget.TextView
 
 class MainActivity : Activity() {
-    private lateinit var limitInput: EditText
+    private lateinit var downloadLimitInput: EditText
+    private lateinit var uploadLimitInput: EditText
     private lateinit var stateLabel: TextView
     private lateinit var toggleButton: Button
 
@@ -29,22 +30,39 @@ class MainActivity : Activity() {
         }
 
         layout.addView(TextView(this).apply {
-            text = "Download limit"
+            text = "Download and upload limits"
             textSize = 26f
         })
         layout.addView(TextView(this).apply {
-            text = "Set an aggregate limit for other apps in bits per second (bps). Uploads are not limited."
+            text = "Set aggregate limits for other apps in bits per second (bps)."
             textSize = 16f
             setPadding(0, padding / 3, 0, padding / 2)
         })
 
-        limitInput = EditText(this).apply {
-            hint = "For example: 1000000"
+        layout.addView(TextView(this).apply {
+            text = "Download limit (bps)"
+            textSize = 16f
+        })
+        downloadLimitInput = EditText(this).apply {
+            hint = "Download limit (bps)"
             inputType = InputType.TYPE_CLASS_NUMBER
             setSingleLine(true)
-            setText(getPreferences(MODE_PRIVATE).getLong(PREF_LIMIT, DEFAULT_LIMIT).toString())
+            setText(getPreferences(MODE_PRIVATE).getLong(PREF_DOWNLOAD_LIMIT, DEFAULT_LIMIT).toString())
         }
-        layout.addView(limitInput, ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        layout.addView(downloadLimitInput, ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+
+        layout.addView(TextView(this).apply {
+            text = "Upload limit (bps)"
+            textSize = 16f
+            setPadding(0, padding / 3, 0, 0)
+        })
+        uploadLimitInput = EditText(this).apply {
+            hint = "Upload limit (bps)"
+            inputType = InputType.TYPE_CLASS_NUMBER
+            setSingleLine(true)
+            setText(getPreferences(MODE_PRIVATE).getLong(PREF_UPLOAD_LIMIT, DEFAULT_LIMIT).toString())
+        }
+        layout.addView(uploadLimitInput, ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
 
         stateLabel = TextView(this).apply {
             textSize = 16f
@@ -69,8 +87,8 @@ class MainActivity : Activity() {
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode == VPN_REQUEST && resultCode == RESULT_OK) {
-            val limit = saveLimit() ?: return
-            startLimiter(limit)
+            val limits = saveLimits() ?: return
+            startLimiter(limits.first, limits.second)
         }
     }
 
@@ -87,26 +105,34 @@ class MainActivity : Activity() {
             return
         }
 
-        val limit = saveLimit() ?: return
+        val limits = saveLimits() ?: return
         val permissionIntent = VpnService.prepare(this)
         if (permissionIntent != null) {
             startActivityForResult(permissionIntent, VPN_REQUEST)
         } else {
-            startLimiter(limit)
+            startLimiter(limits.first, limits.second)
         }
     }
 
-    private fun saveLimit(): Long? {
-        val limit = limitInput.text.toString().trim().toLongOrNull()
-        if (limit == null || limit <= 0L) {
-            limitInput.error = "Enter a positive whole number of bits per second"
+    private fun saveLimits(): Pair<Long, Long>? {
+        val downloadLimit = downloadLimitInput.text.toString().trim().toLongOrNull()
+        if (downloadLimit == null || downloadLimit <= 0L) {
+            downloadLimitInput.error = "Enter a positive whole number of bits per second"
             return null
         }
-        getPreferences(MODE_PRIVATE).edit().putLong(PREF_LIMIT, limit).apply()
-        return limit
+        val uploadLimit = uploadLimitInput.text.toString().trim().toLongOrNull()
+        if (uploadLimit == null || uploadLimit <= 0L) {
+            uploadLimitInput.error = "Enter a positive whole number of bits per second"
+            return null
+        }
+        getPreferences(MODE_PRIVATE).edit()
+            .putLong(PREF_DOWNLOAD_LIMIT, downloadLimit)
+            .putLong(PREF_UPLOAD_LIMIT, uploadLimit)
+            .apply()
+        return downloadLimit to uploadLimit
     }
 
-    private fun startLimiter(limit: Long) {
+    private fun startLimiter(downloadLimitBps: Long, uploadLimitBps: Long) {
         val action = if (LimiterVpnService.isRunning(this)) {
             LimiterVpnService.ACTION_UPDATE_LIMIT
         } else {
@@ -114,7 +140,8 @@ class MainActivity : Activity() {
         }
         val intent = Intent(this, LimiterVpnService::class.java)
             .setAction(action)
-            .putExtra(LimiterVpnService.EXTRA_LIMIT_BPS, limit)
+            .putExtra(LimiterVpnService.EXTRA_DOWNLOAD_LIMIT_BPS, downloadLimitBps)
+            .putExtra(LimiterVpnService.EXTRA_UPLOAD_LIMIT_BPS, uploadLimitBps)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             startForegroundService(intent)
         } else {
@@ -137,7 +164,8 @@ class MainActivity : Activity() {
 
     companion object {
         private const val VPN_REQUEST = 1001
-        private const val PREF_LIMIT = "limit_bps"
+        private const val PREF_DOWNLOAD_LIMIT = "limit_bps"
+        private const val PREF_UPLOAD_LIMIT = "upload_limit_bps"
         private const val DEFAULT_LIMIT = 1_000_000L
     }
 }

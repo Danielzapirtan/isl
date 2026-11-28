@@ -1,8 +1,8 @@
 # DataCap
 
-DataCap is an Android 10+ app that applies one aggregate download-rate limit to device traffic without root. It uses Android's user-approved `VpnService` API and routes IPv4 and IPv6 through a local userspace tunnel. Uploads are not limited.
+DataCap is an Android 10+ app that applies separate aggregate download and upload rate limits to device traffic without root. It uses Android's user-approved `VpnService` API and routes IPv4 and IPv6 through a local userspace tunnel.
 
-Enter a positive integer in bits per second (for example, `1000000` for 1 Mbps), then start the VPN. Android allows only one active VPN at a time; stop DataCap to use another VPN. The app itself is excluded from its VPN so its local tunnel can make protected upstream connections. Traffic is not decrypted or inspected.
+Enter a positive integer in bits per second for each direction (for example, `1000000` for 1 Mbps), then start the VPN. Android allows only one active VPN at a time; stop DataCap to use another VPN. The app itself is excluded from its VPN so its local tunnel can make upstream connections. Traffic is not decrypted or inspected.
 
 ## Build
 

@@ -19,29 +19,38 @@ class LimiterVpnService : VpnService() {
     @Volatile
     private var tunnel: ParcelFileDescriptor? = null
     private var socksServer: LocalSocksServer? = null
-    private var rateLimiter: DownloadRateLimiter? = null
+    private var downloadRateLimiter: DownloadRateLimiter? = null
+    private var uploadRateLimiter: DownloadRateLimiter? = null
     private var monitorThread: Thread? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> stopTunnel()
             ACTION_UPDATE_LIMIT -> {
-                val limit = intent.getLongExtra(EXTRA_LIMIT_BPS, 0L)
-                if (limit > 0L) {
-                    val limiter = rateLimiter
-                    if (limiter == null) {
-                        startTunnel(limit)
+                val downloadLimit = intent.getLongExtra(EXTRA_DOWNLOAD_LIMIT_BPS, 0L)
+                val uploadLimit = intent.getLongExtra(EXTRA_UPLOAD_LIMIT_BPS, 0L)
+                if (downloadLimit > 0L && uploadLimit > 0L) {
+                    val downloadLimiter = downloadRateLimiter
+                    val uploadLimiter = uploadRateLimiter
+                    if (downloadLimiter == null || uploadLimiter == null) {
+                        startTunnel(downloadLimit, uploadLimit)
                     } else {
-                        limiter.setLimitBps(limit)
-                        updateNotification(limit)
+                        downloadLimiter.setLimitBps(downloadLimit)
+                        uploadLimiter.setLimitBps(uploadLimit)
+                        updateNotification(downloadLimit, uploadLimit)
                     }
                 } else {
-                    stopWithError("The download limit must be greater than zero.")
+                    stopWithError("Download and upload limits must be greater than zero.")
                 }
             }
             ACTION_START -> {
-                val limit = intent.getLongExtra(EXTRA_LIMIT_BPS, 0L)
-                if (limit > 0L) startTunnel(limit) else stopWithError("Invalid download limit.")
+                val downloadLimit = intent.getLongExtra(EXTRA_DOWNLOAD_LIMIT_BPS, 0L)
+                val uploadLimit = intent.getLongExtra(EXTRA_UPLOAD_LIMIT_BPS, 0L)
+                if (downloadLimit > 0L && uploadLimit > 0L) {
+                    startTunnel(downloadLimit, uploadLimit)
+                } else {
+                    stopWithError("Invalid download or upload limit.")
+                }
             }
         }
         return START_NOT_STICKY
@@ -57,19 +66,22 @@ class LimiterVpnService : VpnService() {
         super.onDestroy()
     }
 
-    private fun startTunnel(limitBps: Long) {
+    private fun startTunnel(downloadLimitBps: Long, uploadLimitBps: Long) {
         if (tunnel != null) {
-            rateLimiter?.setLimitBps(limitBps)
-            updateNotification(limitBps)
+            downloadRateLimiter?.setLimitBps(downloadLimitBps)
+            uploadRateLimiter?.setLimitBps(uploadLimitBps)
+            updateNotification(downloadLimitBps, uploadLimitBps)
             return
         }
         createNotificationChannel()
-        startForeground(NOTIFICATION_ID, buildNotification(limitBps))
+        startForeground(NOTIFICATION_ID, buildNotification(downloadLimitBps, uploadLimitBps))
 
         try {
-            val limiter = DownloadRateLimiter(limitBps)
-            val proxy = LocalSocksServer(limiter)
-            rateLimiter = limiter
+            val downloadLimiter = DownloadRateLimiter(downloadLimitBps)
+            val uploadLimiter = DownloadRateLimiter(uploadLimitBps)
+            val proxy = LocalSocksServer(downloadLimiter, uploadLimiter)
+            downloadRateLimiter = downloadLimiter
+            uploadRateLimiter = uploadLimiter
             socksServer = proxy
             proxy.start()
 
@@ -84,6 +96,12 @@ class LimiterVpnService : VpnService() {
                   address: 127.0.0.1
                   port: 10808
                   udp: 'udp'
+                mapdns:
+                  address: 198.18.0.2
+                  port: 53
+                  network: 198.18.0.0
+                  netmask: 255.254.0.0
+                  cache-size: 10000
                 misc:
                   log-level: error
             """.trimIndent()
@@ -97,8 +115,7 @@ class LimiterVpnService : VpnService() {
                 .addAddress("fc00::1", 126)
                 .addRoute("0.0.0.0", 0)
                 .addRoute("::", 0)
-                .addDnsServer("1.1.1.1")
-                .addDnsServer("2606:4700:4700::1111")
+                .addDnsServer("198.18.0.2")
 
             try {
                 // This package's sockets must bypass the VPN; the native tunnel and
@@ -115,7 +132,7 @@ class LimiterVpnService : VpnService() {
             }
 
             setRunning(this, true)
-            updateNotification(limitBps)
+            updateNotification(downloadLimitBps, uploadLimitBps)
             monitorTunnel()
         } catch (error: Exception) {
             Log.e(TAG, "Failed to start VPN", error)
@@ -144,7 +161,7 @@ class LimiterVpnService : VpnService() {
     private fun stopWithError(message: String) {
         stopTunnel()
         val manager = getSystemService(NotificationManager::class.java)
-        manager.notify(NOTIFICATION_ID, buildNotification(0L, message))
+        manager.notify(NOTIFICATION_ID, buildNotification(0L, 0L, message))
         stopSelf()
     }
 
@@ -163,18 +180,23 @@ class LimiterVpnService : VpnService() {
             Log.w(TAG, "Failed to close VPN descriptor", error)
         }
         tunnel = null
-        rateLimiter = null
+        downloadRateLimiter = null
+        uploadRateLimiter = null
         setRunning(this, false)
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
 
-    private fun updateNotification(limitBps: Long) {
+    private fun updateNotification(downloadLimitBps: Long, uploadLimitBps: Long) {
         val manager = getSystemService(NotificationManager::class.java)
-        manager.notify(NOTIFICATION_ID, buildNotification(limitBps))
+        manager.notify(NOTIFICATION_ID, buildNotification(downloadLimitBps, uploadLimitBps))
     }
 
-    private fun buildNotification(limitBps: Long, message: String? = null): Notification {
+    private fun buildNotification(
+        downloadLimitBps: Long,
+        uploadLimitBps: Long,
+        message: String? = null,
+    ): Notification {
         val stopIntent = PendingIntent.getService(
             this,
             0,
@@ -183,7 +205,9 @@ class LimiterVpnService : VpnService() {
         )
         return Notification.Builder(this, CHANNEL_ID)
             .setContentTitle("DataCap")
-            .setContentText(message ?: "Download limit: ${limitBps} bps")
+            .setContentText(
+                message ?: "Download: ${downloadLimitBps} bps, upload: ${uploadLimitBps} bps",
+            )
             .setSmallIcon(android.R.drawable.stat_sys_download)
             .setOngoing(message == null)
             .addAction(
@@ -207,7 +231,8 @@ class LimiterVpnService : VpnService() {
         const val ACTION_START = "dev.datacap.START"
         const val ACTION_STOP = "dev.datacap.STOP"
         const val ACTION_UPDATE_LIMIT = "dev.datacap.UPDATE_LIMIT"
-        const val EXTRA_LIMIT_BPS = "limit_bps"
+        const val EXTRA_DOWNLOAD_LIMIT_BPS = "download_limit_bps"
+        const val EXTRA_UPLOAD_LIMIT_BPS = "upload_limit_bps"
 
         private const val TAG = "DataCap"
         private const val CHANNEL_ID = "datacap_vpn"

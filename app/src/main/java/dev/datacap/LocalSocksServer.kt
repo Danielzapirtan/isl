@@ -17,7 +17,8 @@ import java.nio.charset.StandardCharsets
 import kotlin.concurrent.thread
 
 internal class LocalSocksServer(
-    private val limiter: DownloadRateLimiter,
+    private val downloadLimiter: DownloadRateLimiter,
+    private val uploadLimiter: DownloadRateLimiter,
 ) : Closeable {
     @Volatile
     private var closed = false
@@ -94,21 +95,32 @@ internal class LocalSocksServer(
         host: String,
         port: Int,
     ) {
-        val upstream = Socket()
+        var upstream: Socket? = null
         var connected = false
         try {
-            upstream.connect(InetSocketAddress(host, port), CONNECT_TIMEOUT_MILLIS)
+            val connectedUpstream = connectUpstream(host, port)
+            upstream = connectedUpstream
             writeReply(output, REPLY_OK)
             connected = true
 
             thread(name = "datacap-socks-upload") {
                 try {
-                    input.copyTo(upstream.getOutputStream())
+                    val upstreamOutput = connectedUpstream.getOutputStream()
+                    val buffer = ByteArray(TCP_BUFFER_SIZE)
+                    while (true) {
+                        val count = input.read(buffer)
+                        if (count < 0) break
+                        uploadLimiter.acquire(count)
+                        upstreamOutput.write(buffer, 0, count)
+                        upstreamOutput.flush()
+                    }
                 } catch (_: IOException) {
                     // This direction ends when either peer closes.
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
                 } finally {
                     try {
-                        upstream.shutdownOutput()
+                        connectedUpstream.shutdownOutput()
                     } catch (_: IOException) {
                     }
                 }
@@ -116,9 +128,9 @@ internal class LocalSocksServer(
 
             val buffer = ByteArray(TCP_BUFFER_SIZE)
             while (true) {
-                val count = upstream.getInputStream().read(buffer)
+                val count = connectedUpstream.getInputStream().read(buffer)
                 if (count < 0) break
-                limiter.acquire(count)
+                downloadLimiter.acquire(count)
                 output.write(buffer, 0, count)
                 output.flush()
             }
@@ -134,7 +146,7 @@ internal class LocalSocksServer(
             Thread.currentThread().interrupt()
         } finally {
             try {
-                upstream.close()
+                upstream?.close()
             } catch (_: IOException) {
             }
             try {
@@ -142,6 +154,24 @@ internal class LocalSocksServer(
             } catch (_: IOException) {
             }
         }
+    }
+
+    private fun connectUpstream(host: String, port: Int): Socket {
+        var lastError: IOException? = null
+        for (address in InetAddress.getAllByName(host)) {
+            val candidate = Socket()
+            try {
+                candidate.connect(InetSocketAddress(address, port), CONNECT_TIMEOUT_MILLIS)
+                return candidate
+            } catch (error: IOException) {
+                lastError = error
+                try {
+                    candidate.close()
+                } catch (_: IOException) {
+                }
+            }
+        }
+        throw IOException("Could not connect to $host:$port", lastError)
     }
 
     private fun handleUdpAssociate(
@@ -185,11 +215,12 @@ internal class LocalSocksServer(
 
                 if (sender == clientAddress) {
                     val request = parseUdpRequest(packet.data, packet.offset, packet.length) ?: continue
+                    uploadLimiter.acquire(request.payload.size)
                     relay.send(DatagramPacket(request.payload, request.payload.size, request.destination))
                 } else {
                     val peer = clientAddress ?: continue
                     val framed = frameUdpResponse(packet)
-                    limiter.acquire(packet.length)
+                    downloadLimiter.acquire(packet.length)
                     relay.send(DatagramPacket(framed, framed.size, peer))
                 }
             } catch (_: SocketException) {
